@@ -61,4 +61,5 @@ if command -v vibedlp; then
     exit 1
 fi
 cp -r dist/packages /output/
+chown -R --reference=/output /output/packages
 chmod -R a+rX /output/packages
