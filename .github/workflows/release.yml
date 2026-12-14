@@ -10,6 +10,7 @@ on:
         options:
           - all
           - windows
+          - macos
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -130,6 +131,7 @@ jobs:
           if-no-files-found: error
 
   windows:
+    if: github.event_name == 'push' || inputs.platform != 'macos'
     needs: version
     runs-on: windows-2025
     permissions:
@@ -219,9 +221,29 @@ jobs:
           path: dist/packages/*.exe
           if-no-files-found: error
 
-  macos:
-    if: github.event_name == 'push' || inputs.platform == 'all'
+  macos-icons:
+    if: github.event_name == 'push' || inputs.platform != 'windows'
+    name: Render macOS icons
     needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Render the shared iconset
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick
+          bash packaging/macos-icons.sh dist/VibeDLP.iconset
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-iconset
+          path: dist/VibeDLP.iconset/
+          if-no-files-found: error
+
+  macos:
+    if: github.event_name == 'push' || inputs.platform != 'windows'
+    needs: macos-icons
     name: macOS / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -238,11 +260,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.13.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-iconset
+          path: dist/VibeDLP.iconset
       - name: Install build tools
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-          brew install pkgconf imagemagick
+          command -v pkg-config >/dev/null || brew install pkgconf
           python3 packaging/package.py fetch ffmpeg lame opus
           MACOSX_DEPLOYMENT_TARGET=13.0 bash packaging/build-ffmpeg.sh dist/media/bin dist/media/licenses
       - name: Configure Apple signing
@@ -269,6 +295,7 @@ jobs:
       - name: Build and verify disk image
         env:
           APPLE_SIGN_IDENTITY: ${{ vars.APPLE_SIGN_IDENTITY }}
+          VIBEDLP_MACOS_ICONSET: ${{ github.workspace }}/dist/VibeDLP.iconset
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER }}
         run: |

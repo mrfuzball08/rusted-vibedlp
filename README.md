@@ -53,7 +53,7 @@ Para los formatos que requieren resolver desafíos de YouTube, yt-dlp usa [EJS y
 
 ## Construir instaladores
 
-Usa [Build installers](https://github.com/mrfuzball08/rusted-vibedlp/actions/workflows/release.yml) para probar los siete instaladores en una ejecución manual. Selecciona `windows` para compilar y probar solo Windows. Los artefactos aparecen en el resumen de la ejecución.
+Usa [Build installers](https://github.com/mrfuzball08/rusted-vibedlp/actions/workflows/release.yml) para probar los siete instaladores en una ejecución manual. Selecciona `windows` o `macos` para probar solo esa plataforma. Los artefactos aparecen en el resumen de la ejecución.
 
 Para publicar una versión, actualiza la versión en `Cargo.toml` y `Cargo.lock`, integra el cambio en `main` y publica la etiqueta correspondiente, por ejemplo `v0.1.0`. GitHub Actions valida la etiqueta, compila y prueba los paquetes, y publica la release con los instaladores, las fuentes y `SHA256SUMS` cuando todos los trabajos pasan.
 

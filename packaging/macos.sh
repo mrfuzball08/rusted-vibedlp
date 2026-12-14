@@ -22,12 +22,10 @@ python3 packaging/package.py notices "$contents/Resources/licenses"
 cp LICENSE "$contents/Resources/licenses/VibeDLP-GPL-3.0.txt"
 python3 packaging/smoke.py "$contents/MacOS"
 
-iconset="$workspace/VibeDLP.iconset"
-mkdir "$iconset"
-for size in 16 32 128 256 512; do
-    magick -background none ui/icons/brand.svg -resize "${size}x${size}" "$iconset/icon_${size}x${size}.png"
-    magick -background none ui/icons/brand.svg -resize "$((size * 2))x$((size * 2))" "$iconset/icon_${size}x${size}@2x.png"
-done
+iconset=${VIBEDLP_MACOS_ICONSET:-"$workspace/VibeDLP.iconset"}
+if [[ -z ${VIBEDLP_MACOS_ICONSET:-} ]]; then
+    bash packaging/macos-icons.sh "$iconset"
+fi
 iconutil -c icns "$iconset" -o "$contents/Resources/VibeDLP.icns"
 python3 - "$contents/Info.plist" "$id" "$version" <<'PY'
 import plistlib
