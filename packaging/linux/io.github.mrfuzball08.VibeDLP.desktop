@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VibeDLP
+Comment=Download video and audio with yt-dlp
+Comment[es]=Descarga video y audio con yt-dlp
+Exec=vibedlp
+Icon=io.github.mrfuzball08.VibeDLP
+Terminal=false
+StartupWMClass=io.github.mrfuzball08.VibeDLP
+Categories=Network;FileTransfer;

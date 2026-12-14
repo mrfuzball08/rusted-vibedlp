@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mrfuzball08.VibeDLP</id>
+  <name>VibeDLP</name>
+  <summary>Download video and audio with yt-dlp</summary>
+  <summary xml:lang="es">Descarga video y audio con yt-dlp</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>Download individual videos, audio tracks and playlists. Choose an output format and quality and follow the download progress from the desktop.</p>
+    <p xml:lang="es">Descarga videos, pistas de audio y listas de reproducción. Elige el formato y la calidad y sigue el progreso desde el escritorio.</p>
+  </description>
+  <launchable type="desktop-id">io.github.mrfuzball08.VibeDLP.desktop</launchable>
+  <url type="homepage">https://github.com/mrfuzball08/rusted-vibedlp</url>
+  <url type="bugtracker">https://github.com/mrfuzball08/rusted-vibedlp/issues</url>
+  <developer id="io.github.mrfuzball08"><name>VibeDLP contributors</name></developer>
+  <content_rating type="oars-1.1"/>
+</component>

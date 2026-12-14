@@ -220,6 +220,13 @@ export component AppWindow inherits Window {
     in property <bool> custom-destination;
     in property <bool> engine-ready;
     in property <bool> ffmpeg-ready;
+    in property <bool> managed-tools;
+    in property <bool> javascript-ready;
+    in property <bool> can-update-engine;
+    in property <bool> tools-busy;
+    in property <bool> tools-error;
+    in property <string> tools-message;
+    property <bool> tools-missing: !root.engine-ready || !root.ffmpeg-ready || !root.javascript-ready;
     in property <string> settings-message;
 
     in property <bool> busy;
@@ -228,6 +235,7 @@ export component AppWindow inherits Window {
     in property <string> progress-detail;
     in property <float> progress: -1;
     in property <string> result-message;
+    in property <bool> youtube-setup;
     in property <bool> result-error;
     in property <bool> can-open-destination;
 
@@ -236,8 +244,10 @@ export component AppWindow inherits Window {
     callback browse-destination();
     callback reset-destination();
     callback open-destination();
+    callback open-youtube-guide();
     callback choose-theme(int);
     callback refresh-tools();
+    callback manage-tools(bool);
 
     init => { WidgetPalette.color-scheme = ColorScheme.dark; }
 
@@ -251,15 +261,10 @@ export component AppWindow inherits Window {
         HorizontalLayout {
             spacing: 12px;
 
-            Rectangle {
+            Image {
                 width: 42px; height: 42px;
-                border-radius: 30px;
-                background: Palette.scheme.accent;
-                Icon {
-                    width: 22px; height: 22px;
-                    source: @image-url("icons/download.svg");
-                    tint: Palette.scheme.ink;
-                }
+                source: root.icon;
+                image-fit: contain;
             }
             VerticalLayout {
                 alignment: center;
@@ -305,7 +310,10 @@ export component AppWindow inherits Window {
                             AddressInput {
                                 text <=> root.url;
                                 read-only: root.busy;
-                                submitted => { if !root.busy && root.url != "" { root.start-download(); } }
+                                submitted => {
+                                    if !root.busy && !root.tools-busy && root.url != ""
+                                        && (!root.managed-tools || root.engine-ready) { root.start-download(); }
+                                }
                             }
                         }
 
@@ -355,7 +363,8 @@ export component AppWindow inherits Window {
                                 label: "Descargar";
                                 icon: @image-url("icons/download.svg");
                                 primary: true;
-                                enabled: root.url != "";
+                                enabled: root.url != "" && !root.tools-busy
+                                    && (!root.managed-tools || root.engine-ready);
                                 clicked => { root.start-download(); }
                             }
                             if root.busy: Action {
@@ -364,6 +373,27 @@ export component AppWindow inherits Window {
                                 enabled: !root.cancelling;
                                 clicked => { root.cancel-download(); }
                             }
+                        }
+
+                        if root.managed-tools && root.tools-missing && !root.busy && !root.tools-busy: Action {
+                            label: "Descargar herramientas faltantes";
+                            quiet: true;
+                            height: 32px;
+                            clicked => { root.manage-tools(false); }
+                        }
+
+                        if root.tools-message != "": Label {
+                            text: root.tools-message;
+                            color: root.tools-error ? Palette.scheme.danger : Palette.scheme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.youtube-setup && (!root.managed-tools || !root.tools-missing): Action {
+                            label: "Configurar YouTube · requiere EJS y un motor JavaScript";
+                            quiet: true;
+                            height: 32px;
+                            clicked => { root.open-youtube-guide(); }
                         }
 
                         if root.result-message != "": HorizontalLayout {
@@ -510,12 +540,15 @@ export component AppWindow inherits Window {
                             IconTile { icon: @image-url("icons/terminal.svg"); highlighted: true; }
                             SectionTitle {
                                 title: "Herramientas";
-                                description: "Convierte formatos y combina pistas.";
+                                description: root.tools-message != "" ? root.tools-message
+                                    : root.managed-tools ? "Descarga solo las herramientas que faltan."
+                                    : "Convierte formatos y combina pistas.";
                                 horizontal-stretch: 1;
                             }
                             Action {
                                 label: "Comprobar";
                                 height: 34px;
+                                enabled: !root.tools-busy;
                                 clicked => { root.refresh-tools(); }
                             }
                         }
@@ -528,6 +561,24 @@ export component AppWindow inherits Window {
                             Pill {
                                 text: root.ffmpeg-ready ? "FFmpeg · Detectado" : "FFmpeg · Sin instalar";
                                 tint: root.ffmpeg-ready ? Palette.scheme.success : Palette.scheme.danger;
+                            }
+                            if root.managed-tools: Pill {
+                                text: root.javascript-ready ? "JavaScript · Detectado" : "JavaScript · Sin instalar";
+                                tint: root.javascript-ready ? Palette.scheme.success : Palette.scheme.danger;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.managed-tools && (root.tools-missing || root.can-update-engine): HorizontalLayout {
+                            spacing: 8px;
+                            if root.tools-missing: Action {
+                                label: "Descargar faltantes";
+                                enabled: !root.busy && !root.tools-busy;
+                                clicked => { root.manage-tools(false); }
+                            }
+                            if root.can-update-engine: Action {
+                                label: "Actualizar yt-dlp";
+                                enabled: !root.busy && !root.tools-busy;
+                                clicked => { root.manage-tools(true); }
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }

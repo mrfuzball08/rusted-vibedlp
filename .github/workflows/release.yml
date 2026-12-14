@@ -1,0 +1,364 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Instaladores que quieres probar
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: '1.98.0'
+
+jobs:
+  version:
+    name: Validate release version
+    runs-on: ubuntu-24.04
+    outputs:
+      value: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(python3 packaging/package.py version)
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::La etiqueta $GITHUB_REF_NAME debe coincidir con v$version en Cargo.toml."
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux / ${{ matrix.format }}
+    if: github.event_name == 'push' || inputs.platform == 'all'
+    needs: version
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - format: deb
+            image: ubuntu:24.04
+          - format: rpm
+            image: fedora:44
+          - format: arch
+            image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build and install in the target distro
+        run: bash packaging/linux/container.sh "${{ matrix.format }}" "${{ matrix.image }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-${{ matrix.format }}
+          path: dist/packages/
+          if-no-files-found: error
+
+  linux-compatibility:
+    name: Install on ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:26.04
+            format: deb
+            install: apt-get update && apt-get install -y --no-install-recommends python3 /packages/*.deb
+          - image: fedora:45
+            format: rpm
+            install: dnf install -y --setopt=install_weak_deps=False python3 /packages/*.rpm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-${{ matrix.format }}
+          path: dist/packages
+      - name: Verify the same package on the newer system
+        env:
+          INSTALL: ${{ matrix.install }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/dist/packages:/packages:ro" -v "$PWD/packaging:/checks:ro" \
+            "$IMAGE" bash -ec "$INSTALL; command -v vibedlp; python3 /checks/smoke.py /usr/bin"
+
+  flatpak:
+    if: github.event_name == 'push' || inputs.platform == 'all'
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install SDK and builder
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: Build, install and test the sandbox
+        run: |
+          bash packaging/linux/flatpak.sh
+          flatpak install --user -y --noninteractive dist/packages/*.flatpak
+          flatpak run --command=node io.github.mrfuzball08.VibeDLP --version
+          flatpak run --command=python3 io.github.mrfuzball08.VibeDLP - /app/bin < packaging/smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-flatpak
+          path: dist/packages/*.flatpak
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VIBEDLP_WINDOWS_SIGN: ${{ startsWith(github.ref, 'refs/tags/') && vars.WINDOWS_SIGN == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13.13'
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install "$env:RUST_VERSION" --profile minimal
+          rustup default "$env:RUST_VERSION"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            $setup = python packaging/package.py fetch inno-setup
+            $process = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Error al instalar Inno Setup ($($process.ExitCode))." }
+          }
+          if (-not (Get-Command magick -ErrorAction SilentlyContinue)) {
+            choco install imagemagick -y --no-progress
+            $magick = Get-ChildItem "$env:ProgramFiles\ImageMagick*" -Directory | Select-Object -First 1
+            $magick.FullName >> $env:GITHUB_PATH
+          }
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        if: env.VIBEDLP_WINDOWS_SIGN == 'true'
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          allow-no-subscriptions: true
+      - name: Configure Artifact Signing
+        if: env.VIBEDLP_WINDOWS_SIGN == 'true'
+        shell: pwsh
+        env:
+          SIGN_ENDPOINT: ${{ vars.WINDOWS_SIGN_ENDPOINT }}
+          SIGN_ACCOUNT: ${{ vars.WINDOWS_SIGN_ACCOUNT }}
+          SIGN_PROFILE: ${{ vars.WINDOWS_SIGN_PROFILE }}
+        run: |
+          foreach ($name in @('SIGN_ENDPOINT', 'SIGN_ACCOUNT', 'SIGN_PROFILE')) {
+            if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Falta $name." }
+          }
+          nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -OutputDirectory dist/signing -NonInteractive
+          $dll = Get-ChildItem dist/signing -Recurse -Filter Azure.CodeSigning.Dlib.dll |
+            Where-Object { $_.FullName -match '[\\/]x64[\\/]' } | Select-Object -First 1
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'x64\signtool.exe') } |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $dll -or -not $sdk) { throw 'Faltan las herramientas de firma.' }
+          $metadata = Join-Path $PWD 'dist/signing/metadata.json'
+          @{
+            Endpoint=$env:SIGN_ENDPOINT
+            CodeSigningAccountName=$env:SIGN_ACCOUNT
+            CertificateProfileName=$env:SIGN_PROFILE
+          } | ConvertTo-Json | Set-Content $metadata
+          "WINDOWS_SIGNTOOL=$(Join-Path $sdk.FullName 'x64\signtool.exe')" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_DLL=$($dll.FullName)" >> $env:GITHUB_ENV
+          "WINDOWS_SIGN_METADATA=$metadata" >> $env:GITHUB_ENV
+      - name: Build and test installation
+        shell: pwsh
+        run: |
+          ./packaging/windows.ps1
+          $version = python packaging/package.py version
+          $installer = Join-Path $PWD "dist/packages/VibeDLP-$version-windows-x64-setup.exe"
+          $installation = Join-Path $env:LOCALAPPDATA 'Programs\VibeDLP'
+          $process = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Error al instalar ($($process.ExitCode))." }
+          foreach ($tool in @('yt-dlp.exe', 'ffmpeg.exe', 'ffprobe.exe', 'node.exe')) {
+            if (Test-Path (Join-Path $installation $tool)) { throw "El instalador contiene $tool." }
+          }
+          & "$installation/install-tools.ps1" -YtDlp -FFmpeg -Node
+          if ($LASTEXITCODE -ne 0) { throw 'Error al descargar las herramientas.' }
+          python packaging/smoke.py "$installation/tools" --ffmpeg-directory "$installation/tools/ffmpeg"
+          & "$installation/install-tools.ps1" -YtDlp
+          if ($LASTEXITCODE -ne 0) { throw 'Error al buscar actualizaciones de yt-dlp.' }
+          $uninstaller = Get-ChildItem $installation 'unins*.exe' | Select-Object -First 1
+          $process = Start-Process $uninstaller.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Test-Path "$installation/vibedlp.exe") -or (Test-Path "$installation/tools")) { throw 'Error al desinstalar.' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-x64
+          path: dist/packages/*.exe
+          if-no-files-found: error
+
+  macos:
+    if: github.event_name == 'push' || inputs.platform == 'all'
+    needs: version
+    name: macOS / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    env:
+      VIBEDLP_MACOS_SIGN: ${{ startsWith(github.ref, 'refs/tags/') && vars.MACOS_SIGN == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13.13'
+      - name: Install build tools
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          brew install pkgconf imagemagick
+          python3 packaging/package.py fetch ffmpeg lame opus
+          MACOSX_DEPLOYMENT_TARGET=13.0 bash packaging/build-ffmpeg.sh dist/media/bin dist/media/licenses
+      - name: Configure Apple signing
+        if: env.VIBEDLP_MACOS_SIGN == 'true'
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+        run: |
+          : "${CERTIFICATE:?}" "${CERTIFICATE_PASSWORD:?}" "${NOTARY_KEY:?}" "${KEY_ID:?}"
+          keychain="$RUNNER_TEMP/vibedlp.keychain-db"
+          password=$(openssl rand -hex 32)
+          echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/vibedlp.p12"
+          echo "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/AuthKey_$KEY_ID.p8"
+          chmod 600 "$RUNNER_TEMP/AuthKey_$KEY_ID.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/vibedlp.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          echo "APPLE_NOTARY_KEY=$RUNNER_TEMP/AuthKey_$KEY_ID.p8" >> "$GITHUB_ENV"
+      - name: Build and verify disk image
+        env:
+          APPLE_SIGN_IDENTITY: ${{ vars.APPLE_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER }}
+        run: |
+          bash packaging/macos.sh
+          mountpoint=$(mktemp -d)
+          hdiutil attach dist/packages/*.dmg -readonly -nobrowse -mountpoint "$mountpoint"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          codesign --verify --deep --strict "$mountpoint/VibeDLP.app"
+          python3 packaging/smoke.py "$mountpoint/VibeDLP.app/Contents/MacOS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-${{ matrix.runner }}
+          path: dist/packages/*.dmg
+          if-no-files-found: error
+
+  sources:
+    if: github.event_name == 'push' || inputs.platform == 'all'
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare corresponding source
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          python3 packaging/package.py snapshot --release-sources "dist/packages/VibeDLP-$VERSION-sources.tar.gz" "VibeDLP-$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: corresponding-source
+          path: dist/packages/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [version, linux, linux-compatibility, flatpak, windows, macos, sources]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.value }}
+      WINDOWS_SIGN: ${{ vars.WINDOWS_SIGN }}
+      MACOS_SIGN: ${{ vars.MACOS_SIGN }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist/packages
+          merge-multiple: true
+      - name: Publish complete GitHub release
+        working-directory: dist/packages
+        run: |
+          shopt -s nullglob
+          rpm=(vibedlp-"$VERSION"-1.*.x86_64.rpm)
+          if [[ ${#rpm[@]} != 1 ]]; then
+            echo "::error::Se esperaba un paquete RPM x86_64 para $VERSION."
+            exit 1
+          fi
+          assets=(
+            "vibedlp_${VERSION}-1_amd64.deb"
+            "${rpm[0]}"
+            "vibedlp-$VERSION-1-x86_64.pkg.tar.zst"
+            "VibeDLP-$VERSION-linux-x86_64.flatpak"
+            "VibeDLP-$VERSION-windows-x64-setup.exe"
+            "VibeDLP-$VERSION-macos-arm64.dmg"
+            "VibeDLP-$VERSION-macos-x86_64.dmg"
+            "VibeDLP-$VERSION-sources.tar.gz"
+            PKGBUILD
+            vibedlp.tar.gz
+          )
+          for asset in "${assets[@]}"; do
+            if [[ ! -s $asset ]]; then
+              echo "::error::Falta el archivo $asset."
+              exit 1
+            fi
+          done
+          sha256sum -- "${assets[@]}" > SHA256SUMS
+          [[ $WINDOWS_SIGN == true ]] && windows=firmado || windows='sin firma de distribución'
+          [[ $MACOS_SIGN == true ]] && macos='firmado y notarizado' || macos='con firma ad hoc'
+          printf 'Windows: %s.\nmacOS: %s.\n' "$windows" "$macos" > ../notes.md
+          if state=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft'); then
+            if [[ $state != true ]]; then
+              echo "::error::La release $GITHUB_REF_NAME ya está publicada."
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" --clobber -- "${assets[@]}" SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --notes-file ../notes.md -- "${assets[@]}" SHA256SUMS
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false --notes-file ../notes.md

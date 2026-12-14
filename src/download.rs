@@ -2,8 +2,8 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, PipeReader},
-    path::{Path, PathBuf},
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf, absolute},
     process::{Command, ExitStatus, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError},
     thread,
@@ -17,6 +17,7 @@ const ITEM: &str = "VIBEDLP_ITEM ";
 const PROGRESS: &str = "VIBEDLP_PROGRESS ";
 const PROCESSING: &str = "VIBEDLP_PROCESSING";
 const SAVED: &str = "VIBEDLP_SAVED ";
+pub const EJS_GUIDE: &str = "https://github.com/yt-dlp/yt-dlp/wiki/EJS";
 
 #[derive(Clone, Copy)]
 pub enum Format {
@@ -117,14 +118,15 @@ impl Download {
             );
         }
 
-        fs::create_dir_all(&self.destination)
-            .map_err(|error| format!("No se pudo preparar la carpeta de destino. {error}"))?;
+        let destination = absolute(&self.destination).map_err(destination_error)?;
+        fs::create_dir_all(&destination).map_err(destination_error)?;
+        check_destination(&destination)?;
 
         let mut command = Command::new(engine);
         command
-            .current_dir(&self.destination)
             .env("PATH", &tools.path)
             .env("PYTHONUTF8", "1")
+            .env("VIBEDLP_DESTINATION", destination)
             .args([
                 "--ignore-config",
                 "--no-colors",
@@ -137,7 +139,6 @@ impl Download {
                 "--no-simulate",
                 "--socket-timeout",
                 "30",
-                "--windows-filenames",
                 "--trim-filenames",
                 "140",
                 "--output-na-placeholder",
@@ -154,10 +155,20 @@ impl Download {
                 &format!("postprocess:{PROCESSING}"),
                 "--output",
                 &self.format.output_template(),
-            ]);
+            ])
+            // Keep the working directory outside the document portal. Expanding the
+            // variable once preserves whitespace and literal variables in the path.
+            .args(["--paths", "home:${VIBEDLP_DESTINATION}"]);
+        // On Unix, forcing Windows names would also rewrite the parent directories.
+        #[cfg(windows)]
+        command.arg("--windows-filenames");
 
-        if tools.node.is_some() {
-            command.args(["--js-runtimes", "node"]);
+        if let Some(node) = &tools.node
+            && supports_js_runtimes(engine, &tools.path)
+        {
+            let mut runtime = OsString::from("node:");
+            runtime.push(node);
+            command.arg("--js-runtimes").arg(runtime);
         }
 
         if self.playlist {
@@ -214,6 +225,35 @@ impl Download {
     }
 }
 
+pub fn check_destination(path: &Path) -> Result<(), String> {
+    tempfile::tempfile_in(path)
+        .map(drop)
+        .map_err(destination_error)
+}
+
+fn destination_error(error: io::Error) -> String {
+    format!(
+        "No se puede escribir en la carpeta de destino. Elige otra carpeta en Configuración. {error}"
+    )
+}
+
+fn supports_js_runtimes(engine: &Path, path: &OsString) -> bool {
+    // Ubuntu 24.04 ships a yt-dlp version from before this option existed.
+    let mut command = Command::new(engine);
+    command
+        .args(["--ignore-config", "--help"])
+        .env("PATH", path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command.output().is_ok_and(|output| {
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("--js-runtimes ")
+    })
+}
+
 pub struct Tools {
     path: OsString,
     pub yt_dlp: Option<PathBuf>,
@@ -227,6 +267,11 @@ impl Tools {
             .ok()
             .and_then(|path| path.parent().map(Path::to_path_buf));
         let mut directories: Vec<PathBuf> = executable_dir.into_iter().collect();
+        #[cfg(windows)]
+        if let Some(app) = directories.first() {
+            let managed = [app.join("tools"), app.join("tools/ffmpeg")];
+            directories.splice(0..0, managed);
+        }
         if let Some(path) = env::var_os("PATH") {
             directories.extend(env::split_paths(&path).filter(|dir| dir.is_absolute()));
         }
@@ -234,25 +279,65 @@ impl Tools {
         directories.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
 
         let path = env::join_paths(directories).unwrap_or_default();
-        let locate = |program: &str| {
+        let locate_all = |program: &str| {
             let binary = if cfg!(windows) {
                 format!("{program}.exe")
             } else {
                 program.into()
             };
-            which::which_in_global(binary, Some(&path)).ok()?.next()
+            which::which_in_global(binary, Some(&path))
+                .into_iter()
+                .flatten()
         };
+        let probes: Vec<_> = locate_all("ffprobe").collect();
+        let yt_dlp = locate_all("yt-dlp").next();
+        let ffmpeg = locate_all("ffmpeg")
+            .find(|ffmpeg| probes.iter().any(|probe| probe.parent() == ffmpeg.parent()));
+        let node = locate_all("node").next();
 
         Self {
-            yt_dlp: locate("yt-dlp"),
-            ffmpeg: locate("ffmpeg"),
-            node: locate("node"),
+            yt_dlp,
+            ffmpeg,
+            node,
             path,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn javascript_ready(&self) -> bool {
+        use std::os::windows::process::CommandExt;
+
+        let version_at_least = |path: &Path, minimum: (u32, u32)| {
+            let Ok(output) = Command::new(path)
+                .arg("--version")
+                .creation_flags(0x0800_0000)
+                .output()
+            else {
+                return false;
+            };
+            let version = String::from_utf8_lossy(&output.stdout);
+            let mut parts = version
+                .strip_prefix("deno ")
+                .unwrap_or(&version)
+                .trim_start_matches('v')
+                .split('.');
+            output.status.success()
+                && parts
+                    .next()
+                    .and_then(|major| major.parse().ok())
+                    .zip(parts.next().and_then(|minor| minor.parse().ok()))
+                    .is_some_and(|version| version >= minimum)
+        };
+        self.node
+            .as_deref()
+            .is_some_and(|node| version_at_least(node, (22, 0)))
+            || which::which_in_global("deno.exe", Some(&self.path))
+                .is_ok_and(|mut paths| paths.any(|deno| version_at_least(&deno, (2, 3))))
     }
 }
 
 pub enum Update {
+    YoutubeSetup,
     Item {
         title: String,
         position: Option<u64>,
@@ -269,7 +354,7 @@ pub enum Update {
 }
 
 pub enum Outcome {
-    Finished(usize),
+    Finished { count: usize, last_file: PathBuf },
     Cancelled,
 }
 
@@ -294,7 +379,7 @@ pub fn run(
     drop(command); // The reader sees EOF once yt-dlp closes its streams.
 
     let (exit, output) = thread::scope(|scope| {
-        let output = scope.spawn(move || read_output(reader, notify));
+        let output = scope.spawn(move || read_output(BufReader::new(reader), notify));
         let exit = loop {
             match child.inner().try_wait() {
                 Ok(Some(status)) => break Ok(Some(status)),
@@ -327,21 +412,30 @@ pub fn run(
     let Some(status) = exit.map_err(io_error)? else {
         return Ok(Outcome::Cancelled);
     };
-    let (saved, error) = output.map_err(io_error)?;
+    let output = output.map_err(io_error)?;
     if !status.success() {
-        return Err(error.unwrap_or_else(|| describe_exit(status)));
+        return Err(output.last_error.unwrap_or_else(|| describe_exit(status)));
     }
-    if saved == 0 {
-        return Err("yt-dlp terminó sin guardar archivos para ese enlace.".into());
-    }
-    Ok(Outcome::Finished(saved))
+    let last_file = output
+        .last_file
+        .ok_or("yt-dlp terminó sin guardar archivos para ese enlace.")?;
+    Ok(Outcome::Finished {
+        count: output.saved,
+        last_file,
+    })
 }
 
-fn read_output(pipe: PipeReader, notify: impl Fn(Update)) -> io::Result<(usize, Option<String>)> {
-    let mut reader = BufReader::new(pipe);
+#[derive(Default)]
+struct DownloadOutput {
+    saved: usize,
+    last_file: Option<PathBuf>,
+    last_error: Option<String>,
+}
+
+fn read_output(mut reader: impl BufRead, notify: impl Fn(Update)) -> io::Result<DownloadOutput> {
     let mut bytes = Vec::new();
-    let mut last_error = None;
-    let mut saved = 0;
+    let mut youtube_setup = false;
+    let mut result = DownloadOutput::default();
 
     while reader.read_until(b'\n', &mut bytes)? != 0 {
         let output = String::from_utf8_lossy(&bytes);
@@ -381,15 +475,28 @@ fn read_output(pipe: PipeReader, notify: impl Fn(Update)) -> io::Result<(usize, 
             }
         } else if line == PROCESSING {
             notify(Update::Processing);
-        } else if line.starts_with(SAVED) {
-            saved += 1;
+        } else if let Some(path) = line.strip_prefix(SAVED) {
+            if let Ok(path) = serde_json::from_str::<PathBuf>(path) {
+                result.saved += 1;
+                result.last_file = Some(path);
+            }
         } else if let Some(error) = line.strip_prefix("ERROR: ") {
-            last_error = Some(error.to_owned());
+            result.last_error = Some(error.to_owned());
+        } else if !youtube_setup && line.starts_with("WARNING: [youtube]") {
+            let warning = line.to_ascii_lowercase();
+            if warning.contains("no supported javascript runtime")
+                || warning.contains("challenge solver") && warning.contains("skipped")
+                || warning.contains("supported javascript runtime")
+                    && warning.contains("challenge solver script")
+            {
+                youtube_setup = true;
+                notify(Update::YoutubeSetup);
+            }
         }
         bytes.clear();
     }
 
-    Ok((saved, last_error))
+    Ok(result)
 }
 
 fn io_error(error: io::Error) -> String {
@@ -398,4 +505,33 @@ fn io_error(error: io::Error) -> String {
 
 fn describe_exit(status: ExitStatus) -> String {
     format!("yt-dlp se cerró con un error ({status}).")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_youtube_setup_once_and_reads_the_final_path() {
+        let output = concat!(
+            "WARNING: [youtube] No supported JavaScript runtime could be found.\n",
+            "WARNING: [youtube] [jsc] Remote challenge solver script was skipped.\n",
+            "VIBEDLP_SAVED \"Vídeo y música/archivo.mkv\"\n",
+        );
+        let warnings = std::cell::Cell::new(0);
+        let output = read_output(output.as_bytes(), |update| {
+            if matches!(update, Update::YoutubeSetup) {
+                warnings.set(warnings.get() + 1);
+            }
+        })
+        .unwrap();
+
+        assert_eq!(warnings.get(), 1);
+        assert_eq!(output.saved, 1);
+        assert_eq!(
+            output.last_file.unwrap(),
+            Path::new("Vídeo y música/archivo.mkv")
+        );
+        assert!(output.last_error.is_none());
+    }
 }

@@ -1,0 +1,31 @@
+pkgname=vibedlp
+pkgver=0.1.0 # El script de empaquetado toma la versión de Cargo.toml.
+pkgrel=1
+pkgdesc='Descarga video, audio y listas de reproducción con yt-dlp'
+arch=('x86_64')
+url='https://github.com/mrfuzball08/rusted-vibedlp'
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'yt-dlp' 'ffmpeg' 'fontconfig' 'libxkbcommon'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr' 'wayland' 'xdg-utils' 'xdg-desktop-portal')
+makedepends=('rust')
+optdepends=('xdg-desktop-portal-gtk: selector de carpetas en escritorios GTK'
+            'xdg-desktop-portal-kde: selector de carpetas en Plasma'
+            'zenity: selector de carpetas alternativo')
+options=('!debug')
+source=()
+sha256sums=()
+
+build() {
+    cd "$srcdir/vibedlp"
+    cargo build --release --locked
+}
+
+check() {
+    cd "$srcdir/vibedlp"
+    cargo test --release --locked
+}
+
+package() {
+    cd "$srcdir/vibedlp"
+    bash packaging/linux/install.sh "$pkgdir/usr" target/release/vibedlp
+}

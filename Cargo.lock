@@ -5171,6 +5171,7 @@ dependencies = [
  "tempfile",
  "url",
  "which",
+ "zbus",
 ]
 
 [[package]]

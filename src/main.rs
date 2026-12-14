@@ -2,6 +2,8 @@
 
 mod download;
 mod settings;
+#[cfg(windows)]
+mod windows_tools;
 
 use std::{
     cell::RefCell,
@@ -34,7 +36,7 @@ struct AppState {
     store: Store,
     settings: Settings,
     active: Option<ActiveDownload>,
-    last_destination: Option<PathBuf>,
+    last_file: Option<PathBuf>,
 }
 
 impl AppState {
@@ -56,6 +58,8 @@ impl AppState {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    #[cfg(target_os = "linux")]
+    slint::set_xdg_app_id("io.github.mrfuzball08.VibeDLP")?;
     let store = Store::new();
     let settings = store.load().unwrap_or_else(|error| {
         ui.set_settings_message(format!("No se pudo leer la configuración. {error}").into());
@@ -75,11 +79,16 @@ fn main() -> Result<(), slint::PlatformError> {
         store,
         settings,
         active: None,
-        last_destination: None,
+        last_file: None,
     }));
 
     bind_settings(&ui, &state);
     bind_downloads(&ui, &state);
+    #[cfg(windows)]
+    windows_tools::bind(&ui);
+    ui.on_open_youtube_guide(|| {
+        let _ = open::that_detached(download::EJS_GUIDE);
+    });
 
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(100), {
@@ -122,6 +131,10 @@ fn bind_settings(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
                 if let Some(folder) = picker.await
                     && let Some(ui) = weak.upgrade()
                 {
+                    if let Err(error) = download::check_destination(folder.path()) {
+                        ui.set_settings_message(error.into());
+                        return;
+                    }
                     let mut state = state.borrow_mut();
                     let settings = Settings {
                         destination: Some(folder.path().to_path_buf()),
@@ -181,6 +194,7 @@ fn bind_downloads(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
             if let Some(ui) = weak.upgrade() {
                 let mut state = state.borrow_mut();
                 if state.active.is_none()
+                    && !ui.get_tools_busy()
                     && let Err(error) = start_download(&ui, &mut state)
                 {
                     show_error(&ui, &error);
@@ -208,8 +222,8 @@ fn bind_downloads(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
         let weak = ui.as_weak();
         let state = state.clone();
         move || {
-            if let Some(destination) = &state.borrow().last_destination
-                && let Err(error) = open::that_detached(destination)
+            if let Some(file) = &state.borrow().last_file
+                && let Err(error) = open_destination(file)
                 && let Some(ui) = weak.upgrade()
             {
                 show_error(&ui, &format!("No se pudo abrir la carpeta. {error}"));
@@ -218,7 +232,38 @@ fn bind_downloads(ui: &AppWindow, state: &Rc<RefCell<AppState>>) {
     });
 }
 
+fn open_destination(file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "linux")]
+    if Path::new("/.flatpak-info").is_file() {
+        use std::{collections::HashMap, fs::File};
+        use zbus::zvariant::{Fd, OwnedObjectPath, Value};
+
+        // The portal opens the directory containing the file represented by this descriptor.
+        let handle = File::open(file).map_err(|error| {
+            format!("El archivo ya no está disponible. Revisa la carpeta en Configuración. {error}")
+        })?;
+        let connection = zbus::blocking::Connection::session()?;
+        let proxy = zbus::blocking::Proxy::new(
+            &connection,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.OpenURI",
+        )?;
+        let _: OwnedObjectPath = proxy.call(
+            "OpenDirectory",
+            &("", Fd::from(&handle), HashMap::<&str, Value>::new()),
+        )?;
+        return Ok(());
+    }
+    open::that_detached(
+        file.parent()
+            .ok_or("No se encontró la carpeta del archivo.")?,
+    )?;
+    Ok(())
+}
+
 fn start_download(ui: &AppWindow, state: &mut AppState) -> Result<(), String> {
+    ui.set_youtube_setup(false);
     let (formats, index) = if ui.get_audio() {
         (AUDIO_FORMATS, ui.get_audio_format())
     } else {
@@ -249,7 +294,7 @@ fn start_download(ui: &AppWindow, state: &mut AppState) -> Result<(), String> {
         })
         .map_err(|error| format!("No se pudo preparar la descarga. {error}"))?;
 
-    ui.set_active_destination(display_path(&destination).into());
+    ui.set_active_destination(ui.get_destination());
     state.active = Some(ActiveDownload {
         cancel,
         events: updates,
@@ -260,7 +305,7 @@ fn start_download(ui: &AppWindow, state: &mut AppState) -> Result<(), String> {
     ui.set_cancelling(false);
     ui.set_result_message("".into());
     ui.set_can_open_destination(false);
-    state.last_destination = None;
+    state.last_file = None;
     ui.set_progress(-1.0);
     ui.set_progress_title("Preparando descarga".into());
     ui.set_progress_detail("Consultando el enlace con yt-dlp…".into());
@@ -289,8 +334,12 @@ fn poll_download(ui: &AppWindow, state: &mut AppState) {
     ui.set_busy(false);
     ui.set_cancelling(false);
     match result {
-        Ok(Outcome::Finished(count)) => {
-            state.last_destination = Some(active.destination);
+        Ok(Outcome::Finished { count, last_file }) => {
+            state.last_file = Some(if last_file.is_absolute() {
+                last_file
+            } else {
+                active.destination.join(last_file)
+            });
             ui.set_can_open_destination(true);
             ui.set_result_error(false);
             ui.set_result_message(
@@ -309,6 +358,7 @@ fn poll_download(ui: &AppWindow, state: &mut AppState) {
 
 fn show_update(ui: &AppWindow, update: Update) {
     match update {
+        Update::YoutubeSetup => ui.set_youtube_setup(true),
         Update::Item {
             title,
             position,
@@ -388,6 +438,8 @@ fn show_error(ui: &AppWindow, message: &str) {
 fn show_tools(ui: &AppWindow, tools: &Tools) {
     ui.set_engine_ready(tools.yt_dlp.is_some());
     ui.set_ffmpeg_ready(tools.ffmpeg.is_some());
+    #[cfg(windows)]
+    windows_tools::show_status(ui, tools);
 }
 
 fn show_settings(ui: &AppWindow, settings: &Settings) {
@@ -398,5 +450,55 @@ fn show_settings(ui: &AppWindow, settings: &Settings) {
 }
 
 fn display_path(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(folder) = display_document_destination(path) {
+        return folder.display().to_string();
+    }
     path.display().to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn display_document_destination(path: &Path) -> Option<PathBuf> {
+    let runtime_mount =
+        std::env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join("doc"));
+    let relative = path
+        .strip_prefix("/run/flatpak/doc")
+        .ok()
+        .or_else(|| path.strip_prefix(runtime_mount.as_ref()?).ok())?;
+    let id = relative.iter().next()?;
+    let folder = relative.strip_prefix(id).ok()?;
+    let name = folder.iter().next()?;
+    let nested = folder.strip_prefix(name).ok()?;
+
+    if let Some(mut host_path) = id.to_str().and_then(document_host_path) {
+        host_path.extend(nested.components());
+        Some(host_path)
+    } else {
+        Some(folder.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn document_host_path(id: &str) -> Option<PathBuf> {
+    use std::{collections::HashMap, ffi::OsStr, os::unix::ffi::OsStrExt};
+    use zbus::blocking::{Proxy, connection::Builder};
+
+    let connection = Builder::session()
+        .ok()?
+        .method_timeout(Duration::from_secs(1))
+        .build()
+        .ok()?;
+    let portal = "org.freedesktop.portal.Documents";
+    let proxy = Proxy::new(
+        &connection,
+        portal,
+        "/org/freedesktop/portal/documents",
+        portal,
+    )
+    .ok()?;
+    let ids = [id];
+    let paths: HashMap<String, Vec<u8>> = proxy.call("GetHostPaths", &(&ids[..],)).ok()?;
+    let bytes = paths.get(id)?.as_slice();
+    let path = Path::new(OsStr::from_bytes(bytes.strip_suffix(&[0]).unwrap_or(bytes)));
+    path.is_absolute().then(|| path.to_path_buf())
 }

@@ -3,6 +3,8 @@ name = "vibedlp"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/mrfuzball08/rusted-vibedlp"
 description = "Descargas de video y audio con Slint y yt-dlp"
 
 [dependencies]
@@ -30,3 +32,4 @@ slint-build = "=1.17.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Use the desktop's Fontconfig library at runtime, without development headers.
 i-slint-common = { version = "=1.17.1", features = ["fontconfig-dlopen"] }
+zbus = "5.19"

@@ -1,0 +1,33 @@
+{
+  "app-id": "io.github.mrfuzball08.VibeDLP",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "vibedlp",
+  "finish-args": [
+    "--share=network",
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=x11",
+    "--filesystem=xdg-download:create"
+  ],
+  "modules": [
+    {
+      "name": "vibedlp",
+      "buildsystem": "simple",
+      "build-options": {
+        "append-path": "/usr/lib/sdk/rust-stable/bin",
+        "env": {"CARGO_HOME": "/run/build/vibedlp/.cargo"}
+      },
+      "build-commands": [
+        "cargo build --release --locked --offline",
+        "bash packaging/linux/install.sh /app target/release/vibedlp",
+        "bash packaging/build-ffmpeg.sh /app/bin /app/share/licenses/vibedlp",
+        "python3 packaging/package.py flatpak-python /app",
+        "python3 packaging/package.py flatpak-node /app"
+      ],
+      "sources": [{"type": "dir", "path": "flatpak-source"}]
+    }
+  ]
+}
