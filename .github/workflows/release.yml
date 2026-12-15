@@ -301,8 +301,22 @@ jobs:
         run: |
           bash packaging/macos.sh
           mountpoint=$(mktemp -d)
+          detach_image() {
+            for attempt in 1 2 3; do
+              if hdiutil detach "$mountpoint"; then
+                return 0
+              fi
+              sleep "$attempt"
+            done
+            hdiutil detach -force "$mountpoint"
+          }
+          cleanup_image() {
+            local status=$?
+            detach_image && rmdir "$mountpoint" || status=1
+            exit "$status"
+          }
           hdiutil attach dist/packages/*.dmg -readonly -nobrowse -mountpoint "$mountpoint"
-          trap 'hdiutil detach "$mountpoint"' EXIT
+          trap cleanup_image EXIT
           codesign --verify --deep --strict "$mountpoint/VibeDLP.app"
           python3 packaging/smoke.py "$mountpoint/VibeDLP.app/Contents/MacOS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
