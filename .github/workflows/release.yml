@@ -249,7 +249,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: [macos-26]
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       VIBEDLP_MACOS_SIGN: ${{ startsWith(github.ref, 'refs/tags/') && vars.MACOS_SIGN == 'true' }}
